@@ -1,0 +1,57 @@
+# ==========================================
+# .gitignore — POC Training K8s Notebook
+# ==========================================
+
+# Caché local de fuentes de NotebookLM
+.cache/
+
+# Entornos virtuales de Python y empaquetado
+.venv/
+venv/
+env/
+ENV/
+
+# Caché de Python y binarios compilados
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Registros y logs
+*.log
+
+# Archivos temporales de compilación documental
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Directorios de usuario de Chrome headless
+/tmp/chrome-user-data*
+
+# Archivos de bloqueo y temporales de editores
+.~lock.*#
+~$*
+.~lock.*
+*.swp
+*.swo
+*~
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Archivos del sistema operativo y editores / IDEs
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
