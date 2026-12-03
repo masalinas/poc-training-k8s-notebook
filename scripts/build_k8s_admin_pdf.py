@@ -270,7 +270,8 @@ def parse_and_group_sources(ast_sources):
 def build_html_document(modules):
     """Construye el documento HTML completo con estilos, portada, resumen, TOC y módulos."""
     css_styles = r"""
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap');
+    /* Fuentes locales TrueType para garantizar embebido CID TrueType en PDF
+       y preservar espacios/indentación al copiar y pegar desde bloques de código */
 
     @page {
       size: A4 portrait;
@@ -509,8 +510,8 @@ def build_html_document(modules):
     pre {
       background-color: #0f172a;
       color: #f8fafc;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 8pt;
+      font-family: 'DejaVu Sans Mono', 'Liberation Mono', 'Ubuntu Mono', monospace;
+      font-size: 7.8pt;
       line-height: 1.45;
       padding: 12px 14px;
       border-radius: 6px;
@@ -520,12 +521,11 @@ def build_html_document(modules):
       box-shadow: 0 1px 3px rgba(0,0,0,0.1);
       white-space: pre-wrap !important;
       word-wrap: break-word !important;
-      word-break: break-all !important;
-      overflow-wrap: anywhere !important;
+      overflow-wrap: break-word !important;
     }
 
     code {
-      font-family: 'JetBrains Mono', monospace;
+      font-family: 'DejaVu Sans Mono', 'Liberation Mono', 'Ubuntu Mono', monospace;
       font-size: 8.2pt;
       background-color: #f1f5f9;
       color: #0f172a;
@@ -756,12 +756,172 @@ def build_html_document(modules):
     return full_html
 
 
+def _get_mono_space_glyphs_for_page(page):
+    """Obtiene el ID de glifo correspondiente al espacio (U+0020) para cada fuente monoespaciada de la página."""
+    space_glyphs = {}
+    fonts = page.get("/Resources", {}).get("/Font", {})
+    for fname, fref in fonts.items():
+        fobj = fref.get_object()
+        if "Mono" not in str(fobj.get("/BaseFont", "")):
+            continue
+        tounicode_ref = fobj.get("/ToUnicode")
+        if not tounicode_ref:
+            continue
+        tounicode = tounicode_ref.get_object().get_data().decode("latin1", errors="replace")
+        found = None
+        for sec in re.findall(r"beginbfchar(.*?)endbfchar", tounicode, re.DOTALL):
+            m = re.search(r"<([0-9A-Fa-f]{4})>\s*<0020>", sec)
+            if m:
+                found = m.group(1).upper()
+                break
+        if not found:
+            for sec in re.findall(r"beginbfrange(.*?)endbfrange", tounicode, re.DOTALL):
+                for rm in re.finditer(r"<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4})>", sec):
+                    s, e, d = int(rm.group(1), 16), int(rm.group(2), 16), int(rm.group(3), 16)
+                    if d <= 0x0020 <= d + (e - s):
+                        found = f"{s + (0x0020 - d):04X}"
+                        break
+                if found:
+                    break
+        if found:
+            space_glyphs[fname] = found
+    return space_glyphs
+
+
+def _count_space_glyphs(hex_str, space_glyph):
+    """Cuenta cuántos glifos de espacio contiene un operando hexadecimal si todos son espacios."""
+    if not hex_str or len(hex_str) % 4 != 0:
+        return 0
+    glyphs = [hex_str[k : k + 4].upper() for k in range(0, len(hex_str), 4)]
+    if all(g == space_glyph for g in glyphs):
+        return len(glyphs)
+    return 0
+
+
+def preserve_code_indentation_actualtext(writer):
+    """Envuelve los espacios iniciales de las líneas de código en /Span << /ActualText >> para preservar la indentación al copiar."""
+    tf_re = re.compile(r"^(/F\d+)\s+([\d.]+)\s+Tf$")
+    tm_re = re.compile(r"^([\d.-]+\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+Tm$")
+    tj_re = re.compile(r"^(?:([\d.-]+)\s+([\d.-]+)\s+Td\s+)?<([0-9A-Fa-f]+)>\s+Tj$")
+
+    wrapped_total = 0
+    for page in writer.pages:
+        space_glyphs = _get_mono_space_glyphs_for_page(page)
+        if not space_glyphs:
+            continue
+        contents = page.get_contents()
+        if not hasattr(contents, "get_data"):
+            continue
+        data = contents.get_data().decode("latin1")
+        lines = data.splitlines()
+        out = []
+        i = 0
+        page_changed = False
+
+        while i < len(lines):
+            if lines[i] == "BT":
+                end1 = i + 1
+                while end1 < len(lines) and lines[end1] != "ET":
+                    end1 += 1
+                body1 = lines[i + 1 : end1]
+
+                if len(body1) >= 3:
+                    m_tf1 = tf_re.match(body1[0])
+                    m_tm1 = tm_re.match(body1[1])
+                    sg = space_glyphs.get(m_tf1.group(1)) if m_tf1 else None
+                    if m_tf1 and m_tm1 and sg:
+                        ops1 = body1[2:]
+                        parsed_ops = [tj_re.match(op) for op in ops1]
+                        if all(parsed_ops):
+                            # Caso 1: bloque BT..ET separado que solo contiene espacios iniciales antes de otro bloque BT..ET en la misma línea
+                            if end1 + 1 < len(lines) and lines[end1 + 1] == "BT":
+                                n_spaces_list = [_count_space_glyphs(m.group(3), sg) for m in parsed_ops]
+                                if all(n > 0 for n in n_spaces_list):
+                                    end2 = end1 + 2
+                                    while end2 < len(lines) and lines[end2] != "ET":
+                                        end2 += 1
+                                    body2 = lines[end1 + 2 : end2]
+                                    if len(body2) >= 3:
+                                        m_tf2 = tf_re.match(body2[0])
+                                        m_tm2 = tm_re.match(body2[1])
+                                        if (
+                                            m_tf2
+                                            and m_tm2
+                                            and m_tf2.group(0) == m_tf1.group(0)
+                                            and m_tm2.group(1) == m_tm1.group(1)
+                                            and m_tm2.group(3) == m_tm1.group(3)
+                                            and float(m_tm2.group(2)) > float(m_tm1.group(2))
+                                        ):
+                                            total_spaces = sum(n_spaces_list)
+                                            actual_hex = "FEFF" + ("0020" * total_spaces)
+                                            out.append(f"/Span << /ActualText <{actual_hex}> >> BDC")
+                                            out.extend(lines[i : end1 + 1])
+                                            out.append("EMC")
+                                            out.extend(lines[end1 + 1 : end2 + 1])
+                                            i = end2 + 1
+                                            wrapped_total += 1
+                                            page_changed = True
+                                            continue
+
+                            # Caso 2: bloque BT..ET único que comienza con espacios iniciales seguidos de código
+                            n_lead_ops = 0
+                            total_spaces = 0
+                            dx = 0.0
+                            for m in parsed_ops:
+                                n_sp = _count_space_glyphs(m.group(3), sg)
+                                if n_sp > 0:
+                                    n_lead_ops += 1
+                                    total_spaces += n_sp
+                                    if m.group(1) is not None:
+                                        dx += float(m.group(1))
+                                else:
+                                    break
+
+                            if 0 < n_lead_ops < len(parsed_ops):
+                                first_non = parsed_ops[n_lead_ops]
+                                if first_non.group(1) is not None:
+                                    dx += float(first_non.group(1))
+                                new_x = float(m_tm1.group(2)) + dx
+                                actual_hex = "FEFF" + ("0020" * total_spaces)
+                                out.append(f"/Span << /ActualText <{actual_hex}> >> BDC")
+                                out.append("BT")
+                                out.append(body1[0])
+                                out.append(body1[1])
+                                out.extend(ops1[:n_lead_ops])
+                                out.append("ET")
+                                out.append("EMC")
+                                out.append("BT")
+                                out.append(body1[0])
+                                out.append(f"{m_tm1.group(1)} {new_x:g} {m_tm1.group(3)} Tm")
+                                out.append(f"<{first_non.group(3)}> Tj")
+                                out.extend(ops1[n_lead_ops + 1 :])
+                                out.append("ET")
+                                i = end1 + 1
+                                wrapped_total += 1
+                                page_changed = True
+                                continue
+
+                out.extend(lines[i : end1 + 1])
+                i = end1 + 1
+            else:
+                out.append(lines[i])
+                i += 1
+
+        if page_changed:
+            contents.set_data("\n".join(out).encode("latin1"))
+            page.replace_contents(contents)
+
+    print(f"Líneas de código con indentación protegida (/ActualText): {wrapped_total}")
+
+
 def add_pdf_bookmarks(pdf_path, modules):
-    """Inyecta el árbol de marcadores jerárquicos (2 niveles) en el PDF con pypdf."""
-    print("Inyectando árbol de marcadores (Document Outlines) en el panel lateral del PDF...")
+    """Protege la indentación de bloques de código e inyecta el árbol de marcadores (2 niveles) en el PDF con pypdf."""
+    print("Post-procesando PDF (protección de indentación en código y marcadores)...")
     reader = pypdf.PdfReader(pdf_path)
     writer = pypdf.PdfWriter()
     writer.append(reader)
+
+    preserve_code_indentation_actualtext(writer)
 
     named_dests = reader.named_destinations
 
